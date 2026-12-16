@@ -1,0 +1,130 @@
+// Live Fabulous Chatbot -> Sales Master
+// Adds website chat leads to a "Website Leads" tab and puts requested calls in your calendar.
+// It never changes your other tabs, and never overwrites a cell you have edited yourself.
+
+const SECRET = '%%SECRET%%';
+const TAB = 'Website Leads';
+const ADD_TO_CALENDAR = true; // false = do not create calendar entries
+const CALL_MINUTES = 30;
+
+// Columns A to P follow the same order as your Leads Tracker tab.
+const HEADERS = [
+  'Date', 'Contact Name', 'Contact Number', 'Email Id', 'Property Type', 'Budget',
+  'Lead Source', 'Area', 'New Property Address', 'Service Required',
+  'when_do_you_plan_to_start?', 'what_is_most_important_to_you?', 'Details',
+  'Followup/ Conversion/ Rejection Date', 'Time of Call', 'Lead Stage',
+  'Lead ID', 'Bot data (do not edit)'
+];
+const ID_COL = 17;
+const BOT_COL = 18;
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    const d = JSON.parse(e.postData.contents);
+    if (d.secret !== SECRET) return reply({ ok: false, error: 'The secret does not match. Copy the script again from the plugin page.' });
+    lock.waitLock(20000);
+    const sheet = getTab();
+    if (d.test) return reply({ ok: true });
+    saveLead(sheet, d);
+    return reply({ ok: true });
+  } catch (err) {
+    return reply({ ok: false, error: String(err && err.message || err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getTab() {
+  const book = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = book.getSheetByName(TAB);
+  if (!sheet) {
+    sheet = book.insertSheet(TAB, book.getNumSheets());
+    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS])
+      .setFontWeight('bold').setBackground('#4B0132').setFontColor('#ffffff').setWrap(true);
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidth(13, 320);
+    sheet.hideColumns(BOT_COL);
+  }
+  return sheet;
+}
+
+function saveLead(sheet, d) {
+  const call = d.call_at ? new Date(d.call_at) : null;
+  const details = [];
+  if (!d.completed) details.push('Left the chat before finishing.');
+  if (d.questions) details.push('Asked: ' + d.questions);
+  if (d.page) details.push('Page: ' + d.page);
+
+  // What the chatbot wants in each column. Dates are [value, text shown in the sheet].
+  const want = {
+    1: [new Date(d.created_at), day(d.created_at)],
+    2: d.name, 3: d.phone, 5: d.property, 6: d.budget, 7: 'Website Chatbot',
+    9: d.area, 10: d.service, 11: d.start_when, 12: d.priority,
+    13: details.join('\n'),
+    14: call ? [call, day(call)] : '',
+    15: call ? Utilities.formatDate(call, 'Asia/Kolkata', 'h:mm a') : '',
+    16: 'Leads Recd'
+  };
+
+  const last = sheet.getLastRow();
+  let row = 0;
+  if (last > 1) {
+    const ids = sheet.getRange(2, ID_COL, last - 1, 1).getDisplayValues();
+    for (let i = 0; i < ids.length; i++) if (ids[i][0] === d.id) { row = i + 2; break; }
+  }
+  const isNew = !row;
+  if (isNew) row = last + 1;
+
+  const shown = isNew ? [] : sheet.getRange(row, 1, 1, BOT_COL).getDisplayValues()[0];
+  let bot = {};
+  if (!isNew) { try { bot = JSON.parse(shown[BOT_COL - 1]) || {}; } catch (x) { bot = {}; } }
+  const wrote = bot.wrote || {};
+
+  Object.keys(want).forEach(function (key) {
+    const c = Number(key);
+    const isDate = Array.isArray(want[c]);
+    const text = isDate ? want[c][1] : String(want[c] || '');
+    const before = wrote[c] || '';
+    if (!isNew && (shown[c - 1] !== before || text === before)) return; // You edited it, or nothing changed.
+    if (isNew && !text) return;
+    const cell = sheet.getRange(row, c);
+    if (isDate) cell.setNumberFormat('dd-mmm-yy').setValue(want[c][0]);
+    else cell.setNumberFormat('@').setValue(/^[=+\-@']/.test(text) ? "'" + text : text);
+    wrote[c] = text;
+  });
+
+  if (isNew) sheet.getRange(row, ID_COL).setValue(d.id);
+  let calendarError = '';
+  if (call && ADD_TO_CALENDAR) {
+    try { bot.event = putInCalendar(bot.event, call, d); } catch (x) { calendarError = String(x); }
+  }
+  bot.wrote = wrote;
+  if (calendarError) bot.calendarError = calendarError; else delete bot.calendarError;
+  sheet.getRange(row, BOT_COL).setNumberFormat('@').setValue(JSON.stringify(bot));
+}
+
+function putInCalendar(eventId, start, d) {
+  const end = new Date(start.getTime() + CALL_MINUTES * 60000);
+  const cal = CalendarApp.getDefaultCalendar();
+  const old = eventId ? cal.getEventById(eventId) : null;
+  if (old) { old.setTime(start, end); return eventId; }
+  const digits = String(d.phone).charAt(0) === '+' ? d.phone.slice(1) : '91' + d.phone;
+  const about = [
+    'Phone: +' + digits, 'WhatsApp: https://wa.me/' + digits,
+    d.service && 'Needs: ' + d.service, d.property && 'Property: ' + d.property,
+    d.area && 'Location: ' + d.area, d.budget && 'Budget: ' + d.budget,
+    d.start_when && 'Start: ' + d.start_when, 'Lead ID: ' + d.id
+  ].filter(Boolean).join('\n');
+  const event = cal.createEvent('Call ' + (d.name || 'website lead') + ' (website chat)', start, end, { description: about });
+  event.addPopupReminder(10);
+  return event.getId();
+}
+
+function day(value) {
+  return Utilities.formatDate(new Date(value), 'Asia/Kolkata', 'dd-MMM-yy');
+}
+
+function reply(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
